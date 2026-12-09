@@ -1,0 +1,57 @@
+name: Stage Clang 23 images
+on:
+  push:
+    branches: [ci/stage-clang-23]
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86, triple: x86_64-linux-gnu }
+          - { arch: arm64, triple: aarch64-linux-gnu }
+          - { arch: arm, triple: arm-linux-gnueabihf }
+          - { arch: armv5, triple: armv5te-linux-gnueabi }
+          - { arch: riscv64, triple: riscv64-linux-gnu }
+          - { arch: mips, triple: mips-linux-gnu }
+    env:
+      ARCH: ${{ matrix.arch }}
+      TRIPLE: ${{ matrix.triple }}
+      IMAGE: ghcr.io/${{ github.repository_owner }}/staging-clang-23:${{ matrix.arch }}-kselftest-kernelci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build KernelCI job image
+        run: |
+          python3 -m venv "$RUNNER_TEMP/kci"
+          "$RUNNER_TEMP/kci/bin/pip" install -r requirements.txt
+          "$RUNNER_TEMP/kci/bin/python" ./kci docker generate clang-23 kselftest kernelci --arch "$ARCH" > "$RUNNER_TEMP/Dockerfile"
+          docker build --build-arg BASE_IMAGE_REGISTRY=ghcr.io/kernelci/mirror \
+            --build-arg core_url="https://github.com/$GITHUB_REPOSITORY.git" \
+            --build-arg core_rev="$GITHUB_SHA" -t "$IMAGE" - < "$RUNNER_TEMP/Dockerfile"
+      - name: Verify toolchain and compile a target object
+        run: |
+          docker run --rm -e TRIPLE "$IMAGE" sh -ec '
+            test "$(command -v clang)" = /usr/lib/llvm-23/bin/clang
+            clang --version
+            ld.lld --version
+            llvm-readelf --version
+            tuxmake --version
+            echo "int f(void) { return 23; }" | clang --target="$TRIPLE" -x c -ffreestanding -c -o /tmp/test.o -
+            llvm-readelf -h /tmp/test.o'
+      - name: Build a tiny x86 kernel with TuxMake
+        if: matrix.arch == 'x86'
+        run: |
+          curl -fsSL --retry 3 https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.tar.xz -o "$RUNNER_TEMP/linux.tar.xz"
+          tar -xJf "$RUNNER_TEMP/linux.tar.xz" -C "$RUNNER_TEMP"
+          docker run --rm -v "$RUNNER_TEMP/linux-6.18:/src:ro" "$IMAGE" \
+            tuxmake -C /src --runtime=null --toolchain=clang-23 --target-arch=x86_64 --kconfig=tinyconfig kernel
+      - name: Publish verified staging image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
